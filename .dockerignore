@@ -1,0 +1,7 @@
+.git
+.idea
+.env
+.env.*
+bin
+coverage.out
+*_test.go
