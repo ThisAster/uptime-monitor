@@ -1,4 +1,4 @@
-package main
+package application
 
 import (
 	"errors"
@@ -48,6 +48,9 @@ func loadConfig(migrate bool) (config, error) {
 func healthAddress() string {
 	if value := os.Getenv("HTTP_ADDR"); value != "" {
 		return value
+	}
+	if port := os.Getenv("PORT"); port != "" {
+		return net.JoinHostPort("0.0.0.0", port)
 	}
 	return "127.0.0.1:8080"
 }
