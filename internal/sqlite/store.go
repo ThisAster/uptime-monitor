@@ -50,7 +50,7 @@ func Open(ctx context.Context, path string) (*sql.DB, error) {
 	db.SetMaxIdleConns(1)
 	if err := db.PingContext(ctx); err != nil {
 		_ = db.Close()
-		return nil, fmt.Errorf("open SQLite file: %w", err)
+		return nil, fmt.Errorf("open SQLite file %q: %w", absolute, err)
 	}
 	return db, nil
 }
