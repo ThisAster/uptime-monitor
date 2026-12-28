@@ -3,5 +3,11 @@
 !.env.example
 .idea/
 bin/
+data/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
 coverage.out
 *.test

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -12,7 +13,7 @@ import (
 
 type config struct {
 	token       string
-	databaseURL string
+	sqlitePath  string
 	httpAddr    string
 	workers     int
 	maxMonitors int
@@ -20,10 +21,7 @@ type config struct {
 }
 
 func loadConfig(migrate bool) (config, error) {
-	cfg := config{token: strings.TrimSpace(os.Getenv("TELEGRAM_BOT_TOKEN")), databaseURL: os.Getenv("DATABASE_URL"), httpAddr: healthAddress()}
-	if cfg.databaseURL == "" {
-		return config{}, errors.New("DATABASE_URL is required")
-	}
+	cfg := config{token: strings.TrimSpace(os.Getenv("TELEGRAM_BOT_TOKEN")), sqlitePath: sqlitePath(), httpAddr: healthAddress()}
 	if !migrate && cfg.token == "" {
 		return config{}, errors.New("TELEGRAM_BOT_TOKEN is required")
 	}
@@ -43,6 +41,16 @@ func loadConfig(migrate bool) (config, error) {
 	}
 	cfg.retention = time.Duration(days) * 24 * time.Hour
 	return cfg, nil
+}
+
+func sqlitePath() string {
+	if path := os.Getenv("SQLITE_PATH"); path != "" {
+		return path
+	}
+	if dir := os.Getenv("DATA_DIR"); dir != "" {
+		return filepath.Join(dir, "uptime.db")
+	}
+	return filepath.Join("data", "uptime.db")
 }
 
 func healthAddress() string {

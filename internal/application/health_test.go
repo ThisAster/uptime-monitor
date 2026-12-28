@@ -9,14 +9,14 @@ import (
 	"time"
 
 	"uptime-monitor/internal/monitor"
-	"uptime-monitor/internal/postgres"
+	"uptime-monitor/internal/sqlite"
 )
 
 type testHealthStore struct{ err error }
 
 func (s testHealthStore) Ping(context.Context) error { return s.err }
-func (s testHealthStore) Stats(context.Context) (postgres.Stats, error) {
-	return postgres.Stats{Monitors: 2}, s.err
+func (s testHealthStore) Stats(context.Context) (sqlite.Stats, error) {
+	return sqlite.Stats{Monitors: 2}, s.err
 }
 
 func TestReadinessRequiresDatabaseAndScheduler(t *testing.T) {

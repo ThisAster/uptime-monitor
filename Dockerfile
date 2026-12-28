@@ -9,6 +9,8 @@ FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=build /out/uptime-monitor /usr/local/bin/uptime-monitor
+WORKDIR /app
+RUN mkdir -p /app/data && chown 65532:65532 /app/data && chmod 0777 /app/data
 USER 65532:65532
 EXPOSE 8080
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \

@@ -15,13 +15,12 @@ import (
 	"time"
 
 	"github.com/go-telegram/bot"
-	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/joho/godotenv"
 
 	telegram "uptime-monitor/internal/bot"
 	"uptime-monitor/internal/monitor"
 	"uptime-monitor/internal/notification"
-	"uptime-monitor/internal/postgres"
+	"uptime-monitor/internal/sqlite"
 	"uptime-monitor/migrations"
 )
 
@@ -39,26 +38,14 @@ func Run(logger *slog.Logger, migrate, healthcheck bool) error {
 	}
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
-	poolConfig, err := pgxpool.ParseConfig(cfg.databaseURL)
-	if err != nil {
-		return errors.New("invalid DATABASE_URL")
-	}
-	// Network checks do not hold database connections; keep the pool bounded
-	// independently of the worker count and leave capacity for administration.
-	poolConfig.MaxConns = int32(min(cfg.workers+5, 30))
-	poolConfig.ConnConfig.ConnectTimeout = 5 * time.Second
-	poolConfig.ConnConfig.RuntimeParams["application_name"] = "uptime-monitor"
-	pool, err := pgxpool.NewWithConfig(ctx, poolConfig)
-	if err != nil {
-		return fmt.Errorf("create database pool: %w", err)
-	}
-	defer pool.Close()
 	startupCtx, stopStartup := context.WithTimeout(ctx, 2*time.Minute)
 	defer stopStartup()
-	if err := pool.Ping(startupCtx); err != nil {
-		return fmt.Errorf("connect database: %w", err)
+	db, err := sqlite.Open(startupCtx, cfg.sqlitePath)
+	if err != nil {
+		return fmt.Errorf("open database: %w", err)
 	}
-	if err := migrations.Apply(startupCtx, pool); err != nil {
+	defer db.Close()
+	if err := migrations.Apply(startupCtx, db); err != nil {
 		return fmt.Errorf("apply database migrations: %w", err)
 	}
 	if migrate {
@@ -66,7 +53,7 @@ func Run(logger *slog.Logger, migrate, healthcheck bool) error {
 		return nil
 	}
 	stopStartup()
-	store := postgres.New(pool)
+	store := sqlite.New(db)
 	checker := monitor.NewChecker()
 	defer checker.Close()
 	runner := monitor.NewRunner(store, checker, cfg.workers, logger)
@@ -124,7 +111,7 @@ func Run(logger *slog.Logger, migrate, healthcheck bool) error {
 	return nil
 }
 
-func maintenance(ctx context.Context, store *postgres.Store, retention time.Duration, logger *slog.Logger) {
+func maintenance(ctx context.Context, store *sqlite.Store, retention time.Duration, logger *slog.Logger) {
 	ticker := time.NewTicker(5 * time.Minute)
 	defer ticker.Stop()
 	for {

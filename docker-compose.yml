@@ -1,45 +1,17 @@
 services:
-  db:
-    image: postgres:16.16-bookworm@sha256:13549a9e842d6c688c77087e518976f54fa998fb961eeb642e9f86ff0af27caa
-    environment:
-      POSTGRES_DB: uptime
-      POSTGRES_USER: uptime
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-uptime_local}
-    ports:
-      - "127.0.0.1:5432:5432"
-    volumes:
-      - postgres_data:/var/lib/postgresql/data
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U uptime -d uptime"]
-      interval: 5s
-      timeout: 3s
-      retries: 10
-    restart: unless-stopped
-
-  migrate:
-    build: .
-    command: ["--migrate"]
-    environment:
-      DATABASE_URL: postgres://uptime:${POSTGRES_PASSWORD:-uptime_local}@db:5432/uptime?sslmode=disable
-    depends_on:
-      db:
-        condition: service_healthy
-    restart: "no"
-
   bot:
     build: .
     environment:
       TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
-      DATABASE_URL: postgres://uptime:${POSTGRES_PASSWORD:-uptime_local}@db:5432/uptime?sslmode=disable
+      DATA_DIR: /app/data
       CHECK_WORKERS: ${CHECK_WORKERS:-20}
       MAX_MONITORS_PER_USER: ${MAX_MONITORS_PER_USER:-20}
       HISTORY_RETENTION_DAYS: ${HISTORY_RETENTION_DAYS:-30}
       HTTP_ADDR: 0.0.0.0:8080
+    volumes:
+      - uptime_data:/app/data
     ports:
       - "127.0.0.1:8080:8080"
-    depends_on:
-      migrate:
-        condition: service_completed_successfully
     init: true
     stop_grace_period: 30s
     read_only: true
@@ -48,4 +20,4 @@ services:
     restart: unless-stopped
 
 volumes:
-  postgres_data:
+  uptime_data:

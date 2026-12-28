@@ -9,12 +9,12 @@ import (
 	"time"
 
 	"uptime-monitor/internal/monitor"
-	"uptime-monitor/internal/postgres"
+	"uptime-monitor/internal/sqlite"
 )
 
 type healthStore interface {
 	Ping(context.Context) error
-	Stats(context.Context) (postgres.Stats, error)
+	Stats(context.Context) (sqlite.Stats, error)
 }
 
 func healthHandler(store healthStore, runner *monitor.Runner) http.Handler {

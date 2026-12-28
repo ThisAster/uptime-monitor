@@ -1,4 +1,4 @@
-package postgres
+package sqlite
 
 import (
 	"context"
@@ -6,14 +6,11 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
-
-	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgxpool"
 
 	telegram "uptime-monitor/internal/bot"
 	"uptime-monitor/internal/monitor"
@@ -22,50 +19,23 @@ import (
 
 func testStore(t *testing.T) *Store {
 	t.Helper()
-	dsn := os.Getenv("TEST_DATABASE_URL")
-	if dsn == "" {
-		t.Skip("set TEST_DATABASE_URL to run PostgreSQL integration tests")
-	}
-	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
-	admin, err := pgxpool.New(ctx, dsn)
+	db, err := Open(ctx, filepath.Join(t.TempDir(), "uptime.db"))
 	if err != nil {
-		t.Fatalf("connect test database: %v", err)
+		t.Fatalf("Open(test SQLite): %v", err)
 	}
-	schema := fmt.Sprintf("uptime_test_%d", time.Now().UnixNano())
-	quoted := pgx.Identifier{schema}.Sanitize()
-	if _, err := admin.Exec(ctx, "CREATE SCHEMA "+quoted); err != nil {
-		admin.Close()
-		t.Fatalf("create test schema: %v", err)
-	}
-	t.Cleanup(func() {
-		cleanup, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		if _, err := admin.Exec(cleanup, "DROP SCHEMA "+quoted+" CASCADE"); err != nil {
-			t.Errorf("drop test schema: %v", err)
-		}
-		admin.Close()
-	})
-	cfg, err := pgxpool.ParseConfig(dsn)
-	if err != nil {
-		t.Fatalf("parse test database config: %v", err)
-	}
-	cfg.ConnConfig.RuntimeParams["search_path"] = schema
-	pool, err := pgxpool.NewWithConfig(ctx, cfg)
-	if err != nil {
-		t.Fatalf("create test pool: %v", err)
-	}
-	t.Cleanup(pool.Close)
-	if err := migrations.Apply(ctx, pool); err != nil {
+	t.Cleanup(func() { _ = db.Close() })
+	if err := migrations.Apply(ctx, db); err != nil {
 		t.Fatalf("apply migrations: %v", err)
 	}
-	if err := migrations.Apply(ctx, pool); err != nil {
+	if err := migrations.Apply(ctx, db); err != nil {
 		t.Fatalf("repeat migrations: %v", err)
 	}
-	if err := migrations.Verify(ctx, pool); err != nil {
+	if err := migrations.Verify(ctx, db); err != nil {
 		t.Fatalf("verify migrations: %v", err)
 	}
-	return New(pool)
+	return New(db)
 }
 
 func addMonitor(t *testing.T, s *Store, userID int64, rawURL string) monitor.Monitor {
@@ -84,7 +54,7 @@ func addMonitor(t *testing.T, s *Store, userID int64, rawURL string) monitor.Mon
 
 func due(t *testing.T, s *Store, id int64) {
 	t.Helper()
-	if _, err := s.pool.Exec(t.Context(), "UPDATE monitors SET next_check_at=now()-interval '1 second' WHERE id=$1", id); err != nil {
+	if _, err := s.db.ExecContext(t.Context(), "UPDATE monitors SET next_check_at=? WHERE id=?", time.Now().Add(-time.Second), id); err != nil {
 		t.Fatalf("make monitor due: %v", err)
 	}
 }
@@ -110,10 +80,42 @@ func record(t *testing.T, s *Store, id int64, success bool) (monitor.Monitor, mo
 func countRows(t *testing.T, s *Store, table string) int {
 	t.Helper()
 	var count int
-	if err := s.pool.QueryRow(t.Context(), "SELECT count(*) FROM "+pgx.Identifier{table}.Sanitize()).Scan(&count); err != nil {
+	if err := s.db.QueryRowContext(t.Context(), "SELECT count(*) FROM "+table).Scan(&count); err != nil {
 		t.Fatalf("count %s: %v", table, err)
 	}
 	return count
+}
+
+func TestSQLiteFileSurvivesReopen(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "uptime.db")
+	db, err := Open(t.Context(), path)
+	if err != nil {
+		t.Fatalf("Open(%q) = %v, want no error", path, err)
+	}
+	if err := migrations.Apply(t.Context(), db); err != nil {
+		_ = db.Close()
+		t.Fatalf("Apply(%q) = %v, want no error", path, err)
+	}
+	first := New(db)
+	m := addMonitor(t, first, 101, "https://example.com")
+	if err := db.Close(); err != nil {
+		t.Fatalf("Close(%q) = %v, want no error", path, err)
+	}
+	db, err = Open(t.Context(), path)
+	if err != nil {
+		t.Fatalf("Open(existing %q) = %v, want no error", path, err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	if err := migrations.Apply(t.Context(), db); err != nil {
+		t.Fatalf("Apply(existing %q) = %v, want no error", path, err)
+	}
+	got, err := New(db).Monitor(t.Context(), 101, m.ID)
+	if err != nil || got.URL != m.URL {
+		t.Errorf("Monitor(after reopen, %d) = (%+v,%v), want URL %q", m.ID, got, err, m.URL)
+	}
+	if _, err := db.ExecContext(t.Context(), "INSERT INTO monitors(user_id,url,host,interval_seconds,timeout_seconds) VALUES (999,'https://bad.example','bad.example',60,10)"); err == nil {
+		t.Error("insert monitor with missing owner = nil error, want foreign-key rejection")
+	}
 }
 
 func TestOwnershipRegistrationAndQuota(t *testing.T) {
@@ -170,17 +172,17 @@ func TestHistoryOwnershipAndLatestFive(t *testing.T) {
 
 	checkedAt := time.Date(2026, time.January, 1, 12, 0, 0, 0, time.UTC)
 	for i := 0; i < 6; i++ {
-		_, err := s.pool.Exec(t.Context(), `INSERT INTO check_results
+		_, err := s.db.ExecContext(t.Context(), `INSERT INTO check_results
 			(monitor_id, run_token, checked_at, latency_ms, status_code, success, error_kind)
-			VALUES ($1, $2, $3, $4, 200, true, '')`,
+			VALUES (?, ?, ?, ?, 200, true, '')`,
 			owned.ID, i+1, checkedAt.Add(time.Duration(i/2)*time.Minute), (i+1)*25)
 		if err != nil {
 			t.Fatalf("insert check result %d: %v", i+1, err)
 		}
 	}
-	if _, err := s.pool.Exec(t.Context(), `INSERT INTO check_results
+	if _, err := s.db.ExecContext(t.Context(), `INSERT INTO check_results
 		(monitor_id, run_token, checked_at, latency_ms, status_code, success, error_kind)
-		VALUES ($1, 1, $2, 999, 503, false, 'http_status')`, other.ID, checkedAt.Add(time.Hour)); err != nil {
+		VALUES (?, 1, ?, 999, 503, false, 'http_status')`, other.ID, checkedAt.Add(time.Hour)); err != nil {
 		t.Fatalf("insert other monitor result: %v", err)
 	}
 
@@ -241,7 +243,7 @@ func TestIncidentLifecycleAndOrderedOutbox(t *testing.T) {
 		t.Errorf("recovery = status %s, want UP, one incident and two events", current.Status)
 	}
 	var resolution string
-	if err := s.pool.QueryRow(t.Context(), "SELECT resolution FROM incidents").Scan(&resolution); err != nil || resolution != "recovered" {
+	if err := s.db.QueryRowContext(t.Context(), "SELECT resolution FROM incidents").Scan(&resolution); err != nil || resolution != "recovered" {
 		t.Errorf("incident resolution = (%q,%v), want recovered", resolution, err)
 	}
 	down, found, err := s.ClaimNotification(t.Context())
@@ -254,7 +256,7 @@ func TestIncidentLifecycleAndOrderedOutbox(t *testing.T) {
 	if _, found, err := s.ClaimNotification(t.Context()); err != nil || found {
 		t.Errorf("claim recovery before outage delivered = (%t,%v), want false,nil", found, err)
 	}
-	if _, err := s.pool.Exec(t.Context(), "UPDATE notification_outbox SET next_attempt_at=now() WHERE id=$1", down.ID); err != nil {
+	if _, err := s.db.ExecContext(t.Context(), "UPDATE notification_outbox SET next_attempt_at=? WHERE id=?", time.Now(), down.ID); err != nil {
 		t.Fatal(err)
 	}
 	retry, found, err := s.ClaimNotification(t.Context())
@@ -300,7 +302,7 @@ func TestPauseAndExpiredLeaseFenceOldResults(t *testing.T) {
 	if countRows(t, s, "check_results") != 0 {
 		t.Error("paused job must not persist a result")
 	}
-	if _, err := s.pool.Exec(t.Context(), "UPDATE monitors SET lease_until=now()-interval '1 second' WHERE id=$1", m.ID); err != nil {
+	if _, err := s.db.ExecContext(t.Context(), "UPDATE monitors SET lease_until=? WHERE id=?", time.Now().Add(-time.Second), m.ID); err != nil {
 		t.Fatal(err)
 	}
 	job, found, err := s.ClaimMonitor(t.Context())
@@ -324,8 +326,8 @@ func TestIncidentTransactionRollsBackWhenOutboxFails(t *testing.T) {
 	for range 2 {
 		record(t, s, m.ID, false)
 	}
-	_, err := s.pool.Exec(t.Context(), `CREATE FUNCTION reject_event() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'test rejection'; END $$;
-		CREATE TRIGGER reject_event BEFORE INSERT ON notification_outbox FOR EACH ROW EXECUTE FUNCTION reject_event()`)
+	_, err := s.db.ExecContext(t.Context(), `CREATE TRIGGER reject_event BEFORE INSERT ON notification_outbox
+		BEGIN SELECT RAISE(FAIL, 'test rejection'); END`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -345,7 +347,7 @@ func TestIncidentTransactionRollsBackWhenOutboxFails(t *testing.T) {
 	if current.Failures != 2 || current.Status != monitor.Unknown || countRows(t, s, "check_results") != 2 || countRows(t, s, "incidents") != 0 {
 		t.Errorf("rolled back result left state %+v; want two failures, UNKNOWN, two checks, no incident", current)
 	}
-	if _, err := s.pool.Exec(t.Context(), "DROP TRIGGER reject_event ON notification_outbox"); err != nil {
+	if _, err := s.db.ExecContext(t.Context(), "DROP TRIGGER reject_event"); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.SaveResult(t.Context(), job, r); err != nil {
@@ -416,10 +418,10 @@ func TestCleanupPreservesPendingEventsAndIncidents(t *testing.T) {
 	for range 3 {
 		record(t, s, m.ID, false)
 	}
-	if _, err := s.pool.Exec(t.Context(), "UPDATE check_results SET checked_at=now()-interval '40 days'"); err != nil {
+	if _, err := s.db.ExecContext(t.Context(), "UPDATE check_results SET checked_at=?", time.Now().Add(-40*24*time.Hour)); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.pool.Exec(t.Context(), "UPDATE notification_outbox SET created_at=now()-interval '40 days'"); err != nil {
+	if _, err := s.db.ExecContext(t.Context(), "UPDATE notification_outbox SET created_at=?", time.Now().Add(-40*24*time.Hour)); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.Cleanup(t.Context(), 30*24*time.Hour); err != nil {
@@ -428,7 +430,7 @@ func TestCleanupPreservesPendingEventsAndIncidents(t *testing.T) {
 	if countRows(t, s, "check_results") != 0 || countRows(t, s, "notification_outbox") != 1 || countRows(t, s, "incidents") != 1 {
 		t.Error("Cleanup() must remove old results while preserving the incident and pending event")
 	}
-	if _, err := s.pool.Exec(t.Context(), "UPDATE notification_outbox SET sent_at=now()-interval '40 days'"); err != nil {
+	if _, err := s.db.ExecContext(t.Context(), "UPDATE notification_outbox SET sent_at=?", time.Now().Add(-40*24*time.Hour)); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.Cleanup(t.Context(), 30*24*time.Hour); err != nil {
